@@ -16,6 +16,11 @@
 
 #include <gtsam/nonlinear/ISAM2.h>
 
+#include <algorithm>
+#include <deque>
+#include <iterator>
+#include <mutex>
+
 using namespace gtsam;
 
 using symbol_shorthand::X; // Pose3 (x,y,z,r,p,y)
@@ -147,6 +152,33 @@ public:
     bool system_initialized = false;
     float initialize_pose[6];
 
+    // ---- wheel odometry (all off unless useWheelOdom is true) ----
+    // /wheel/odom gives the base_link pose in its own odometry frame. Only increments
+    // between two scan times are used, moved into the lidar frame with T_lidar_base.
+    bool useWheelOdom = false;
+    bool wheelOdomInitialGuess = true;      // scan matching starts from the wheel translation
+    bool wheelOdomFactor = true;            // BetweenFactor between keyframes in the graph
+    std::string wheelOdomTopic;
+    double wheelOdomTimeOffset = 0.0;       // s, added to scan time before looking up wheel odom
+    double wheelOdomMaxTimeGap = 0.2;       // s, max gap between two wheel samples to interpolate
+    double wheelOdomTransNoiseBase = 0.02;  // m, sigma of a keyframe increment ...
+    double wheelOdomTransNoisePerMeter = 0.02;  // ... plus this much per metre travelled
+    double wheelOdomYawNoiseBase = 0.01;    // rad
+    double wheelOdomYawNoisePerRad = 0.05;  // rad per rad turned
+    double wheelOdomDisagreeTrans = 0.10;   // m, lidar and wheel increments differ by more than
+    double wheelOdomDisagreeRatio = 0.10;   //    this + ratio*distance -> lidar is likely wrong
+    double lidarDegenerateNoiseScale = 10.0;  // lidar odom sigma x this when scan matching is degenerate
+    double lidarDisagreeNoiseScale = 10.0;    // lidar odom sigma x this when it disagrees with wheels
+    gtsam::Pose3 T_lidar_base;              // base_link pose expressed in the lidar frame
+
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr subWheelOdom;
+    std::deque<std::pair<double, gtsam::Pose3>> wheelOdomQueue;  // (stamp, base_link pose)
+    std::mutex mtxWheel;
+    double lastScanTime = -1.0;             // previous processed scan, for the initial guess
+    int wheelGuessCount = 0, wheelFactorCount = 0, wheelMissCount = 0;
+    int wheelDisagreeCount = 0, degenerateCount = 0;
+    double lastWheelStatsTime = -1.0;
+
     std::unique_ptr<tf2_ros::TransformBroadcaster> br;
 
     mapOptimization(const rclcpp::NodeOptions & options) : ParamServer("liorf_localization_mapOptimization", options)
@@ -189,8 +221,145 @@ public:
         downSizeFilterICP.setLeafSize(loopClosureICPSurfLeafSize, loopClosureICPSurfLeafSize, loopClosureICPSurfLeafSize);
         downSizeFilterSurroundingKeyPoses.setLeafSize(surroundingKeyframeDensity, surroundingKeyframeDensity, surroundingKeyframeDensity); // for surrounding key poses of scan-to-map optimization
 
+        setupWheelOdometry();
+
         allocateMemory();
         loadGlobalMap();
+    }
+
+    void setupWheelOdometry()
+    {
+        declare_parameter("useWheelOdom", false);
+        get_parameter("useWheelOdom", useWheelOdom);
+        declare_parameter("wheelOdomTopic", "/wheel/odom");
+        get_parameter("wheelOdomTopic", wheelOdomTopic);
+        declare_parameter("wheelOdomInitialGuess", true);
+        get_parameter("wheelOdomInitialGuess", wheelOdomInitialGuess);
+        declare_parameter("wheelOdomFactor", true);
+        get_parameter("wheelOdomFactor", wheelOdomFactor);
+        declare_parameter("wheelOdomTimeOffset", 0.0);
+        get_parameter("wheelOdomTimeOffset", wheelOdomTimeOffset);
+        declare_parameter("wheelOdomMaxTimeGap", 0.2);
+        get_parameter("wheelOdomMaxTimeGap", wheelOdomMaxTimeGap);
+        declare_parameter("wheelOdomTransNoiseBase", 0.02);
+        get_parameter("wheelOdomTransNoiseBase", wheelOdomTransNoiseBase);
+        declare_parameter("wheelOdomTransNoisePerMeter", 0.02);
+        get_parameter("wheelOdomTransNoisePerMeter", wheelOdomTransNoisePerMeter);
+        declare_parameter("wheelOdomYawNoiseBase", 0.01);
+        get_parameter("wheelOdomYawNoiseBase", wheelOdomYawNoiseBase);
+        declare_parameter("wheelOdomYawNoisePerRad", 0.05);
+        get_parameter("wheelOdomYawNoisePerRad", wheelOdomYawNoisePerRad);
+        declare_parameter("wheelOdomDisagreeTrans", 0.10);
+        get_parameter("wheelOdomDisagreeTrans", wheelOdomDisagreeTrans);
+        declare_parameter("wheelOdomDisagreeRatio", 0.10);
+        get_parameter("wheelOdomDisagreeRatio", wheelOdomDisagreeRatio);
+        declare_parameter("lidarDegenerateNoiseScale", 10.0);
+        get_parameter("lidarDegenerateNoiseScale", lidarDegenerateNoiseScale);
+        declare_parameter("lidarDisagreeNoiseScale", 10.0);
+        get_parameter("lidarDisagreeNoiseScale", lidarDisagreeNoiseScale);
+        // base_link pose in the lidar frame: x y z roll pitch yaw (m, rad).
+        // Default from localization_bringup: lidar_link -> base_link = (-0.238, -0.187, 0).
+        declare_parameter("wheelOdomExtrinsic", std::vector<double>{-0.238, -0.187, 0.0, 0.0, 0.0, 0.0});
+        std::vector<double> ext;
+        get_parameter("wheelOdomExtrinsic", ext);
+        if (ext.size() != 6)
+            throw std::runtime_error("wheelOdomExtrinsic must have 6 values: x y z roll pitch yaw");
+        T_lidar_base = gtsam::Pose3(gtsam::Rot3::RzRyRx(ext[3], ext[4], ext[5]),
+                                    gtsam::Point3(ext[0], ext[1], ext[2]));
+
+        if (!useWheelOdom)
+            return;
+        subWheelOdom = create_subscription<nav_msgs::msg::Odometry>(
+            wheelOdomTopic, 200,
+            std::bind(&mapOptimization::wheelOdomHandler, this, std::placeholders::_1));
+        RCLCPP_INFO(get_logger(),
+            "Wheel odometry ON: topic %s, initial guess %s, factor %s, extrinsic [%.3f %.3f %.3f %.3f %.3f %.3f]",
+            wheelOdomTopic.c_str(), wheelOdomInitialGuess ? "on" : "off", wheelOdomFactor ? "on" : "off",
+            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5]);
+    }
+
+    void wheelOdomHandler(const nav_msgs::msg::Odometry::SharedPtr msg)
+    {
+        const auto & p = msg->pose.pose;
+        gtsam::Pose3 pose(gtsam::Rot3::Quaternion(p.orientation.w, p.orientation.x, p.orientation.y, p.orientation.z),
+                          gtsam::Point3(p.position.x, p.position.y, p.position.z));
+        double t = ROS_TIME(msg->header.stamp);
+        std::lock_guard<std::mutex> lock(mtxWheel);
+        if (!wheelOdomQueue.empty() && t <= wheelOdomQueue.back().first)
+        {
+            if (t < wheelOdomQueue.back().first - 1.0)
+                wheelOdomQueue.clear();  // time jumped back (bag restarted): start over
+            else
+                return;                   // duplicate / out of order sample
+        }
+        wheelOdomQueue.emplace_back(t, pose);
+        // keyframes can be far apart in time when the robot stands still
+        while (wheelOdomQueue.back().first - wheelOdomQueue.front().first > 600.0)
+            wheelOdomQueue.pop_front();
+    }
+
+    // base_link pose at time t (scan time), interpolated between wheel samples
+    bool wheelPoseAt(double t, gtsam::Pose3 & out)
+    {
+        t += wheelOdomTimeOffset;
+        std::lock_guard<std::mutex> lock(mtxWheel);
+        if (wheelOdomQueue.size() < 2 || t < wheelOdomQueue.front().first)
+            return false;
+        if (t >= wheelOdomQueue.back().first)
+        {
+            // the newest sample may be slightly older than the scan; allow a short hold
+            if (t - wheelOdomQueue.back().first > wheelOdomMaxTimeGap)
+                return false;
+            out = wheelOdomQueue.back().second;
+            return true;
+        }
+        auto it = std::lower_bound(wheelOdomQueue.begin(), wheelOdomQueue.end(), t,
+            [](const std::pair<double, gtsam::Pose3> & a, double v) { return a.first < v; });
+        auto prev = std::prev(it);
+        double dt = it->first - prev->first;
+        if (dt > wheelOdomMaxTimeGap)
+            return false;
+        double a = dt > 0.0 ? (t - prev->first) / dt : 0.0;
+        out = prev->second.interpolateRt(it->second, a);
+        return true;
+    }
+
+    // Motion of the lidar between scan times t1 and t2, measured by the wheels
+    bool wheelIncrementLidar(double t1, double t2, gtsam::Pose3 & deltaLidar)
+    {
+        gtsam::Pose3 b1, b2;
+        if (!wheelPoseAt(t1, b1) || !wheelPoseAt(t2, b2))
+        {
+            wheelMissCount++;
+            if (wheelMissCount == 1 || wheelMissCount % 50 == 0)
+            {
+                std::lock_guard<std::mutex> lock(mtxWheel);
+                RCLCPP_WARN(get_logger(),
+                    "No wheel odometry for scan interval [%.3f, %.3f] (wheel buffer [%.3f, %.3f], %zu samples, misses %d). "
+                    "Check the topic and wheelOdomTimeOffset.",
+                    t1 + wheelOdomTimeOffset, t2 + wheelOdomTimeOffset,
+                    wheelOdomQueue.empty() ? 0.0 : wheelOdomQueue.front().first,
+                    wheelOdomQueue.empty() ? 0.0 : wheelOdomQueue.back().first,
+                    wheelOdomQueue.size(), wheelMissCount);
+            }
+            return false;
+        }
+        // lidar pose L = B * T_base_lidar  =>  L1^-1 L2 = T_lidar_base (B1^-1 B2) T_lidar_base^-1
+        deltaLidar = T_lidar_base * b1.between(b2) * T_lidar_base.inverse();
+        return true;
+    }
+
+    void logWheelStats()
+    {
+        if (!useWheelOdom)
+            return;
+        if (lastWheelStatsTime < 0 || timeLaserInfoCur - lastWheelStatsTime > 30.0)
+        {
+            lastWheelStatsTime = timeLaserInfoCur;
+            RCLCPP_INFO(get_logger(),
+                "wheel odom: guesses %d, factors %d, misses %d, lidar/wheel disagreements %d, degenerate keyframes %d",
+                wheelGuessCount, wheelFactorCount, wheelMissCount, wheelDisagreeCount, degenerateCount);
+        }
     }
 
     void allocateMemory()
@@ -308,6 +477,8 @@ public:
             publishOdometry();
 
             publishFrames();
+
+            logWheelStats();
         }
     }
 
@@ -865,6 +1036,31 @@ public:
 
     void updateInitialGuess()
     {
+        const bool firstScan = cloudKeyPoses3D->points.empty();
+        const Eigen::Affine3f transLast = trans2Affine3f(transformTobeMapped);
+
+        updateInitialGuessImu();
+
+        // Keep the IMU-based rotation, take the translation from the wheels. The IMU's
+        // translation comes from a velocity that is itself corrected only by our last
+        // poses: one bad match and both run away together, even with the robot at rest.
+        // In a long corridor scan matching cannot move the pose along the degenerate
+        // direction, so whatever the guess says there is what comes out.
+        gtsam::Pose3 dL;
+        if (useWheelOdom && wheelOdomInitialGuess && !firstScan && lastScanTime > 0.0 &&
+            wheelIncrementLidar(lastScanTime, timeLaserInfoCur, dL))
+        {
+            Eigen::Vector3f t = transLast * Eigen::Vector3f(float(dL.x()), float(dL.y()), float(dL.z()));
+            transformTobeMapped[3] = t.x();
+            transformTobeMapped[4] = t.y();
+            transformTobeMapped[5] = t.z();
+            wheelGuessCount++;
+        }
+        lastScanTime = timeLaserInfoCur;
+    }
+
+    void updateInitialGuessImu()
+    {
         // save current transformation before any processing
         incrementalOdometryAffineFront = trans2Affine3f(transformTobeMapped);
 
@@ -1358,12 +1554,72 @@ public:
             gtSAMgraph.add(PriorFactor<Pose3>(0, trans2gtsamPose(transformTobeMapped), priorNoise));
             initialEstimate.insert(0, trans2gtsamPose(transformTobeMapped));
         }else{
-            noiseModel::Diagonal::shared_ptr odometryNoise = noiseModel::Diagonal::Variances((Vector(6) << 1e-6, 1e-6, 1e-6, 1e-4, 1e-4, 1e-4).finished());
             gtsam::Pose3 poseFrom = pclPointTogtsamPose3(cloudKeyPoses6D->points.back());
             gtsam::Pose3 poseTo   = trans2gtsamPose(transformTobeMapped);
-            gtSAMgraph.add(BetweenFactor<Pose3>(cloudKeyPoses3D->size()-1, cloudKeyPoses3D->size(), poseFrom.between(poseTo), odometryNoise));
-            initialEstimate.insert(cloudKeyPoses3D->size(), poseTo);
+            gtsam::Pose3 lidarDelta = poseFrom.between(poseTo);
+            const size_t keyFrom = cloudKeyPoses3D->size() - 1, keyTo = cloudKeyPoses3D->size();
+
+            // sigma multiplier for the lidar odometry factor (1 = upstream behaviour)
+            double lidarScale = 1.0;
+            if (useWheelOdom && wheelOdomFactor)
+                lidarScale = addWheelOdomFactor(keyFrom, keyTo, cloudKeyPoses6D->points.back().time, lidarDelta);
+
+            const double s2 = lidarScale * lidarScale;
+            noiseModel::Diagonal::shared_ptr odometryNoise = noiseModel::Diagonal::Variances(
+                (Vector(6) << 1e-6 * s2, 1e-6 * s2, 1e-6 * s2, 1e-4 * s2, 1e-4 * s2, 1e-4 * s2).finished());
+            gtSAMgraph.add(BetweenFactor<Pose3>(keyFrom, keyTo, lidarDelta, odometryNoise));
+            initialEstimate.insert(keyTo, poseTo);
         }
+    }
+
+    // Adds a wheel-odometry BetweenFactor from the previous keyframe to this one.
+    // Returns the sigma multiplier to use for the lidar odometry factor.
+    double addWheelOdomFactor(size_t keyFrom, size_t keyTo, double timeFrom, const gtsam::Pose3 & lidarDelta)
+    {
+        if (isDegenerate)
+            degenerateCount++;
+
+        gtsam::Pose3 wheelDelta;
+        if (!wheelIncrementLidar(timeFrom, timeLaserInfoCur, wheelDelta))
+            return 1.0;
+
+        // Noise in the base frame, GTSAM order (rot x, rot y, rot z, x, y, z). Wheels say
+        // nothing about roll, pitch or height, so those stay loose.
+        const gtsam::Pose3 deltaBase = T_lidar_base.inverse() * wheelDelta * T_lidar_base;
+        const double dist = deltaBase.translation().norm();
+        const double turn = std::abs(deltaBase.rotation().yaw());
+        const double sT = wheelOdomTransNoiseBase + wheelOdomTransNoisePerMeter * dist;
+        const double sYaw = wheelOdomYawNoiseBase + wheelOdomYawNoisePerRad * turn;
+        gtsam::Vector6 sigma;
+        sigma << 0.5, 0.5, sYaw, sT, sT, 0.5;
+        gtsam::Matrix6 covBase = gtsam::Matrix6::Zero();
+        covBase.diagonal() = sigma.array().square().matrix();
+        // same motion expressed between lidar poses: xi_lidar = Ad(T_lidar_base) xi_base
+        const gtsam::Matrix6 Ad = T_lidar_base.AdjointMap();
+        const gtsam::Matrix6 covLidar = Ad * covBase * Ad.transpose();
+        gtSAMgraph.add(BetweenFactor<Pose3>(keyFrom, keyTo, wheelDelta,
+                                            noiseModel::Gaussian::Covariance(covLidar)));
+        wheelFactorCount++;
+
+        // When scan matching is degenerate (corridor) or clearly disagrees with the wheels
+        // (glass, reflections), trust the lidar increment less so the wheels can hold the pose.
+        double scale = 1.0;
+        if (isDegenerate)
+            scale = std::max(scale, lidarDegenerateNoiseScale);
+
+        const gtsam::Pose3 diff = wheelDelta.between(lidarDelta);
+        const double dTrans = diff.translation().norm();
+        const double dYaw = std::abs(diff.rotation().yaw());
+        if (dTrans > wheelOdomDisagreeTrans + wheelOdomDisagreeRatio * dist ||
+            dYaw > 0.05 + wheelOdomDisagreeRatio * turn)
+        {
+            wheelDisagreeCount++;
+            scale = std::max(scale, lidarDisagreeNoiseScale);
+            RCLCPP_WARN(get_logger(),
+                "Keyframe %zu: lidar and wheel odometry disagree by %.3f m / %.2f deg over %.2f m%s",
+                keyTo, dTrans, dYaw * 180.0 / M_PI, dist, isDegenerate ? " (degenerate scan match)" : "");
+        }
+        return scale;
     }
 
     void addGPSFactor()
